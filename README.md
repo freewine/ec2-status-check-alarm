@@ -148,11 +148,12 @@ aws lambda invoke --region cn-northwest-1 \
    ```
    应看到 Reboot 和 Recover 两个告警。
 2. **终止实例**：终止该实例后再次查询，两个告警应已被删除。
-3. **查看日志**：
+3. **查看日志**：栈显式创建了日志组，名称由 CloudFormation 生成，不是默认的 `/aws/lambda/<FunctionName>`。先从函数配置取出实际日志组名再查看：
    ```bash
-   aws logs tail /aws/lambda/<FunctionName> --region cn-northwest-1 --since 30m
+   LOG_GROUP=$(aws lambda get-function-configuration --region cn-northwest-1 \
+     --function-name <FunctionName> --query LoggingConfig.LogGroup --output text)
+   aws logs tail "$LOG_GROUP" --region cn-northwest-1 --since 30m
    ```
-   或在 CloudWatch 日志组中查找该 Lambda 对应的日志组。
 4. **测试通知**：参见手册第 6.2 节。`set-alarm-state` 会触发已配置的动作，可能包括 reboot，请只在测试实例上进行。
 
 ## 7. 排错
@@ -171,18 +172,83 @@ aws lambda invoke --region cn-northwest-1 \
 - **修改 SNS 或标签参数**：用新的 `-c` 参数重新 `cdk deploy`。此变更只对之后创建的告警生效。要刷新已有告警，需要先删除旧告警，再运行补建（补建会跳过已存在的告警）。
 - **修改告警规格**（阈值、周期等）：修改 `lambda/handler.ts` 中的 `putAlarms`，再重新部署。同样只对新建的告警生效，已有告警可以用 CLI 删除后补建。
 
-## 9. 卸载
+## 9. 删除（卸载）
+
+完整删除分三步：先删除栈，停止自动化；再清理 Lambda 已创建的告警；最后按需清理其他残留。顺序不能反：如果先删告警、后删栈，中间新启动的实例仍会被自动建告警。
+
+以下命令都需要使用部署时的账号凭证和区域（见 3.2），多区域部署时每个区域执行一遍。
+
+### 9.1 删除栈
 
 ```bash
-npx cdk destroy
+export AWS_REGION=cn-northwest-1 CDK_DEFAULT_REGION=cn-northwest-1
+export CDK_DEFAULT_ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+npx cdk destroy            # 会要求输入 y 确认；加 --force 可跳过确认
 ```
-- 会删除本栈的所有资源，包括新建的 SNS Topic，但**不会删除 Lambda 已经创建的 CloudWatch 告警**。需要先手动清理，参见手册第 7 节：
+
+`cdk destroy` 删除的资源：
+
+| 资源 | 删除情况 |
+|---|---|
+| EventBridge Rule、Lambda、IAM Role | 删除 |
+| CloudWatch LogGroup（Lambda 日志） | 删除，日志随之丢失。需要保留日志请先导出 |
+| SQS 死信队列 | 删除，队列中的消息随之丢失。需要排查失败事件请先查看 |
+| SNS Topic 及其邮件订阅（方式 A 新建的） | 删除 |
+| 已有 SNS Topic（方式 B） | **不删除，也不修改**。如果当初为本方案手动给 Topic 策略加过 `cloudwatch.amazonaws.com` 的发布权限，不再需要时请自行移除 |
+
+如果没有本地代码，也可以直接删除 CloudFormation 栈，效果相同：
+```bash
+aws cloudformation delete-stack --region $AWS_REGION --stack-name Ec2StatusAlarmStack
+aws cloudformation wait stack-delete-complete --region $AWS_REGION --stack-name Ec2StatusAlarmStack
+```
+
+### 9.2 删除 Lambda 已创建的告警
+
+告警是 Lambda 通过 API 创建的，不属于栈资源，`cdk destroy` **不会删除**。栈删除后这些告警仍在计费（见 [price.md](./price.md)），仍会执行 reboot / recover；如果新建的 SNS Topic 已随栈删除，告警的通知会失败。
+
+> 注意：下面的命令按名称匹配 `EC2-i-*StatusCheckFailed*`。如果账号里还有按[手册](./EC2状态检查告警配置手册.md)手动创建的同名告警，也会被一并匹配，请先预览确认。
+
+**删除全部告警**
+
+```bash
+# 1. 预览，并统计数量
+aws cloudwatch describe-alarms --region $AWS_REGION --alarm-name-prefix "EC2-i-" \
+  --query "MetricAlarms[?contains(AlarmName,'StatusCheckFailed')].AlarmName" --output text \
+  | tr '\t' '\n' | tee /tmp/ec2-status-alarms.txt
+wc -l < /tmp/ec2-status-alarms.txt
+
+# 2. 确认无误后删除（delete-alarms 单次最多 100 个，用 xargs 分批）
+xargs -r -n 100 aws cloudwatch delete-alarms --region $AWS_REGION --alarm-names < /tmp/ec2-status-alarms.txt
+```
+
+**只删除某台实例的告警**
+
+```bash
+ID=i-xxxxxxxxxxxxxxxxx
+aws cloudwatch delete-alarms --region $AWS_REGION --alarm-names \
+  "EC2-$ID-StatusCheckFailed-Instance-Reboot" "EC2-$ID-StatusCheckFailed-System-Recover"
+```
+
+不存在的告警名会被忽略，重复执行没有副作用。
+
+### 9.3 确认删除结果
+
+```bash
+# 栈应不存在（报 "does not exist"）
+aws cloudformation describe-stacks --region $AWS_REGION --stack-name Ec2StatusAlarmStack
+
+# 告警应为空
+aws cloudwatch describe-alarms --region $AWS_REGION --alarm-name-prefix "EC2-i-" \
+  --query "MetricAlarms[?contains(AlarmName,'StatusCheckFailed')].AlarmName" --output text
+```
+
+### 9.4 其他残留（一般无需处理）
+
+- **CloudWatch 服务关联角色** `AWSServiceRoleForCloudWatchEvents`：首次创建带 EC2 动作的告警时自动生成，不收费，其他带 EC2 动作的告警也会用到，通常保留。
+- **CDKToolkit 栈**（bootstrap 创建）：同一账号和区域的其他 CDK 应用也会使用，通常保留。确认没有其他 CDK 应用后才可删除。它的资产 S3 桶设置了保留策略，删除栈后桶仍在，需要清空（含所有对象版本）后手动删除：
   ```bash
-  aws cloudwatch describe-alarms --region $AWS_REGION --alarm-name-prefix "EC2-i-" \
-    --query "MetricAlarms[?contains(AlarmName,'StatusCheckFailed')].AlarmName" --output text
+  aws cloudformation delete-stack --region $AWS_REGION --stack-name CDKToolkit
   ```
-  确认列表无误后，再用 `delete-alarms` 删除（单次最多 100 个）。
-- bootstrap 创建的 `CDKToolkit` 栈是共享资源，通常不需要删除。
 
 ## 10. 项目结构
 
@@ -191,6 +257,7 @@ bin/app.ts                          # 入口，读取 -c 参数
 lib/ec2-status-alarm-stack.ts       # Stack 定义
 lambda/handler.ts                   # Lambda 代码（事件处理 + 补建）
 cdk.json  package.json  tsconfig.json
+price.md                            # 宁夏区成本评估
 ```
 
 ## 11. 参数汇总
